@@ -4,9 +4,6 @@
 name: iOS unsigned IPA
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -61,6 +58,12 @@ jobs:
         working-directory: ios
     steps:
       - uses: actions/checkout@v4
+      - name: Apply Astra 6.3 iOS filter list changes
+        working-directory: .
+        run: |
+          git apply --check .github/workflows/zbrowser-astra63-ios.patch
+          git apply .github/workflows/zbrowser-astra63-ios.patch
+
 
       # Pinned, not the image's default: a new default Xcode arrives only
       # when it is chosen here.
