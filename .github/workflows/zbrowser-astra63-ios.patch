@@ -316,63 +316,180 @@ index 859171b..a7c44fc 100644
          static let updatedAt = "content_blocking_lists_updated_at"
          /// The compiled lists last in use, one identifier per line.
 diff --git a/ios/ZenCompanion/Browser/ContentBlocking/ContentBlockingViews.swift b/ios/ZenCompanion/Browser/ContentBlocking/ContentBlockingViews.swift
-index 48b383d..507164b 100644
+index 48b383d..93d001a 100644
 --- a/ios/ZenCompanion/Browser/ContentBlocking/ContentBlockingViews.swift
 +++ b/ios/ZenCompanion/Browser/ContentBlocking/ContentBlockingViews.swift
-@@ -81,6 +81,7 @@ private struct BlockingSwitches: View {
- /// The body of the "Content blocking" settings page: the switches for every
- /// site and what feeds them. The page title names it, so no header here.
- struct ContentBlockingSettingsView: View {
-+    @State private var address = ""
-     let scheme: ColorScheme
-     private var blocker: ContentBlocker { .shared }
- 
-@@ -92,6 +93,44 @@ struct ContentBlockingSettingsView: View {
+@@ -92,6 +92,17 @@ struct ContentBlockingSettingsView: View {
                  onChange: { category, on in blocker.update(blocker.settings.with(category, on: on)) }
              )
  
-+            Text("Filter lists").font(.headline)
-+            ForEach(FilterList.allCases, id: \.rawValue) { list in
-+                Toggle(isOn: Binding(
-+                    get: { !blocker.disabled.contains(list.rawValue) },
-+                    set: { blocker.enable(list, on: $0) }
-+                )) {
-+                    VStack(alignment: .leading) {
-+                        Text(list.displayName)
-+                        Text(list.categories.map { $0.rawValue.capitalized }.joined(separator: " · "))
-+                            .font(.caption).foregroundStyle(.secondary)
-+                    }
-+                }
-+                .tint(Palette.coral(scheme))
-+            }
-+            Text("Custom ad lists").font(.headline).padding(.top, 8)
-+            Text("Imports up to 100,000 domain rules like ||ads.example^. Remove and add again to refresh.")
-+                .font(.caption)
-+            ForEach(blocker.custom, id: \.self) { url in
-+                HStack {
-+                    Text(verbatim: url).font(.callout)
-+                    Spacer()
-+                    Button("Remove", role: .destructive) { blocker.removeCustom(url) }
++            NavigationLink {
++                FilterListsPage(scheme: scheme)
++            } label: {
++                SettingsRow(title: "Filter lists", systemImage: "line.3.horizontal.decrease.circle", scheme: scheme) {
++                    SettingsChevron(scheme: scheme)
 +                }
 +            }
-+            TextField("HTTPS list URL", text: $address)
-+                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-+                .textFieldStyle(.roundedBorder)
-+            Button("Add list") {
-+                let input = address
-+                Task {
-+                    await blocker.addCustom(input)
-+                    if blocker.custom.contains(input), address == input { address = "" }
-+                }
-+            }
-+            .disabled(blocker.importing || address.isEmpty)
-+            if blocker.importing || blocker.applying { ProgressView("Applying…") }
-+            if let error = blocker.listError { Text(error).font(.caption).foregroundStyle(.red) }
++            .buttonStyle(PressedButtonStyle())
++            .liftCard(scheme)
++            .accessibilityIdentifier("settings.filterLists")
 +
              caption
                  .zenFont(13, design: .rounded)
                  .foregroundStyle(Palette.ink(scheme).opacity(0.6))
-@@ -263,3 +302,19 @@ struct ContentBlockingSetupView: View {
+@@ -107,6 +118,151 @@ struct ContentBlockingSettingsView: View {
+     }
+ }
+ 
++private struct FilterListsPage: View {
++    let scheme: ColorScheme
++    private var blocker: ContentBlocker { .shared }
++    @State private var address = ""
++    @FocusState private var editingAddress: Bool
++
++    var body: some View {
++        SettingsSubpage(title: "Filter lists", scheme: scheme) {
++            SettingsSection(title: "Built-in lists", scheme: scheme) {
++                VStack(spacing: 0) {
++                    ForEach(FilterList.allCases, id: \.rawValue) { list in
++                        if list != FilterList.allCases.first { SettingsHairline(scheme: scheme) }
++                        SettingsToggleRow(
++                            title: LocalizedStringKey(list.displayName),
++                            systemImage: list.categories.count > 1 ? "shield" : (list.categories.first?.symbol ?? "shield"),
++                            scheme: scheme,
++                            subtitle: list.categories.count > 1 ? LocalizedStringKey("Ads and trackers") : list.categories.first?.title,
++                            isOn: Binding(
++                                get: { !blocker.disabled.contains(list.rawValue) },
++                                set: { blocker.enable(list, on: $0) }
++                            )
++                        )
++                    }
++                }
++                .liftCard(scheme)
++                if blocker.applying { progress("Applying filters…") }
++            }
++
++            SettingsSection(title: "Custom ad lists", scheme: scheme) {
++                if blocker.custom.isEmpty {
++                    note("No custom lists yet. Enter a direct HTTPS link to add one.")
++                } else {
++                    VStack(spacing: 0) {
++                        ForEach(blocker.custom, id: \.self) { url in
++                            if url != blocker.custom.first { SettingsHairline(scheme: scheme) }
++                            customRow(url)
++                        }
++                    }
++                    .liftCard(scheme)
++                }
++                importCard
++                if let error = blocker.listError {
++                    Text(verbatim: error)
++                        .zenFont(13, design: .rounded)
++                        .foregroundStyle(.orange)
++                        .padding(.horizontal, 4)
++                        .accessibilityLabel(Text("Error: \\(error)"))
++                }
++                note("Each list can contain up to 100,000 domain rules like ||ads.example^. Remove and add a list again to refresh it.")
++            }
++        }
++        .scrollDismissesKeyboard(.interactively)
++    }
++
++    private func customRow(_ url: String) -> some View {
++        SettingsRow(
++            title: "\\(URL(string: url)?.host ?? url)",
++            systemImage: "link",
++            scheme: scheme,
++            subtitle: "\\(url)"
++        ) {
++            Button(role: .destructive) {
++                blocker.removeCustom(url)
++            } label: {
++                Image(systemName: "trash")
++                    .font(.system(size: 14, weight: .semibold))
++                    .foregroundStyle(Color.red.opacity(0.8))
++                    .frame(width: 44, height: 44)
++                    .contentShape(Rectangle())
++            }
++            .buttonStyle(LiquidPressButtonStyle())
++            .accessibilityLabel(Text("Remove \\(url)"))
++        }
++        .padding(.vertical, 4)
++    }
++
++    private var importCard: some View {
++        VStack(spacing: 0) {
++            VStack(alignment: .leading, spacing: 4) {
++                Text("HTTPS list URL")
++                    .zenFont(12, weight: .medium, design: .rounded)
++                    .foregroundStyle(Palette.ink(scheme).opacity(0.5))
++                    .accessibilityHidden(true)
++                TextField("https://example.com/filters.txt", text: $address)
++                    .zenFont(15, design: .rounded)
++                    .foregroundStyle(Palette.ink(scheme))
++                    .tint(Palette.coral(scheme))
++                    .keyboardType(.URL)
++                    .textInputAutocapitalization(.never)
++                    .autocorrectionDisabled()
++                    .focused($editingAddress)
++                    .submitLabel(.go)
++                    .onSubmit { addList() }
++                    .accessibilityLabel(Text("HTTPS list URL"))
++            }
++            .padding(.horizontal, 16)
++            .padding(.vertical, 10)
++            SettingsHairline(scheme: scheme)
++            if blocker.importing {
++                progress("Importing list…")
++                    .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
++                    .padding(.horizontal, 16)
++            } else {
++                Button(action: addList) {
++                    SettingsRow(title: "Add list", systemImage: "plus", scheme: scheme, color: Palette.coral(scheme)) {
++                        EmptyView()
++                    }
++                }
++                .buttonStyle(PressedButtonStyle())
++                .disabled(input.isEmpty)
++                .opacity(input.isEmpty ? 0.5 : 1)
++            }
++        }
++        .liftCard(scheme)
++    }
++
++    private var input: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
++
++    private func addList() {
++        let url = input
++        guard !url.isEmpty, !blocker.importing else { return }
++        editingAddress = false
++        Task {
++            await blocker.addCustom(url)
++            if input == url, blocker.listError == nil, blocker.custom.contains(url) { address = "" }
++        }
++    }
++
++    private func progress(_ title: LocalizedStringKey) -> some View {
++        HStack(spacing: 8) {
++            ProgressView().tint(Palette.coral(scheme))
++            note(title)
++        }
++        .accessibilityElement(children: .combine)
++    }
++
++    private func note(_ title: LocalizedStringKey) -> some View {
++        Text(title)
++            .zenFont(13, design: .rounded)
++            .foregroundStyle(Palette.ink(scheme).opacity(0.6))
++            .fixedSize(horizontal: false, vertical: true)
++            .padding(.horizontal, 4)
++    }
++}
++
+ /// "Site Settings" inside the browser menu: the switches for one site. A switch
+ /// that is off in Settings stays off here, with a note saying so.
+ struct SiteSettingsControls: View {
+@@ -263,3 +419,19 @@ struct ContentBlockingSetupView: View {
          .interactiveDismissDisabled()
      }
  }
