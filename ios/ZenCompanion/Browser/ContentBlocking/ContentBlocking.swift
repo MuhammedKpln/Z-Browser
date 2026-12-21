@@ -109,6 +109,20 @@ enum FilterList: String, CaseIterable, Sendable {
     case peterLowe = "peter-lowe"
     case hageziLight = "hagezi-light"
 
+    var displayName: String {
+        switch self {
+        case .easylist: return "EasyList"
+        case .easyprivacy: return "EasyPrivacy"
+        case .ublockFilters: return "uBlock Origin – Filters"
+        case .ublockBadware: return "uBlock Origin – Badware"
+        case .ublockQuickFixes: return "uBlock Origin – Quick fixes"
+        case .ublockPrivacy: return "uBlock Origin – Privacy"
+        case .ublockUnbreak: return "uBlock Origin – Unbreak"
+        case .peterLowe: return "Peter Lowe’s Ad and tracking server list"
+        case .hageziLight: return "HaGeZi Multi LIGHT"
+        }
+    }
+
     var url: URL {
         switch self {
         case .easylist: return URL(string: "https://easylist.to/easylist/easylist.txt")!
@@ -293,7 +307,13 @@ final class ContentBlocker {
     /// The ad list's own date, for the caption in Settings.
     private(set) var lastModified: String?
 
+    private(set) var subscriptions = FilterSubscriptions()
+    private(set) var applyingLists = false
+    private(set) var addingList = false
+    private(set) var applyFailed = false
+    @ObservationIgnored private var requestedBuild = 0
     @ObservationIgnored private var lists: [FilterList: BlockList] = [:]
+    @ObservationIgnored private var customDomainLists: [BlockList] = []
     @ObservationIgnored private var ruleLists: [BlockCategory: [WKContentRuleList]] = [:]
     @ObservationIgnored private var consentBundle: String?
     /// The wrapped bundle last put on a web view, for frames that ask for it.
@@ -303,6 +323,10 @@ final class ContentBlocker {
 
     init(preferences: PreferencesStoring = AppServices.preferences) {
         self.preferences = preferences
+        if let json = preferences.string(Keys.subscriptions, scope: .standard),
+           let saved = try? JSONDecoder().decode(FilterSubscriptions.self, from: Data(json.utf8)) {
+            subscriptions = saved
+        }
     }
 
     func start() {
@@ -345,12 +369,28 @@ final class ContentBlocker {
         guard settings.ads || settings.trackers, FilterListUpdates.isDue(lastUpdate: last, now: Date()) else { return }
         updating = true
         defer { updating = false }
-        let result = await Self.downloadLists()
+        let selected = FilterList.allCases.filter { !subscriptions.disabledBuiltIns.contains($0.rawValue) }
+        let result = await Self.downloadLists(selected)
+        var customChanged = false
+        var customChecked = false
+        for list in subscriptions.custom where list.enabled {
+            guard let update = await Self.fetchCustom(list.url),
+                  subscriptions.custom.contains(where: { $0.id == list.id && $0.enabled }) else { continue }
+            customChecked = true
+            let file = Self.customFile(list.id)
+            let wrote = await Task.detached(priority: .utility) {
+                guard (try? String(contentsOf: file, encoding: .utf8)) != update.text else { return false }
+                return Self.storeCustom(update.text, at: file)
+            }.value
+            if !subscriptions.custom.contains(where: { $0.id == list.id }) {
+                try? FileManager.default.removeItem(at: file)
+            } else if wrote { customChanged = true }
+        }
         // Checked, even when nothing changed: the next check is a day later.
-        if result.checked {
+        if result.checked || customChecked {
             preferences.setString(String(Date().timeIntervalSince1970), Keys.updatedAt, scope: .standard)
         }
-        if result.changed { await loadLists() }
+        if result.changed || customChanged { await loadLists() }
     }
 
     /// The compiled lists last used, looked up by the identifiers saved after
@@ -372,6 +412,61 @@ final class ContentBlocker {
         if ruleLists.isEmpty, !restored.isEmpty { ruleLists = restored }
     }
 
+    func setList(_ list: FilterList, enabled: Bool) {
+        if enabled { subscriptions.disabledBuiltIns.remove(list.rawValue) }
+        else { subscriptions.disabledBuiltIns.insert(list.rawValue) }
+        subscriptionsChanged()
+    }
+
+    func setCustomList(_ id: UUID, enabled: Bool) {
+        guard let i = subscriptions.custom.firstIndex(where: { $0.id == id }) else { return }
+        subscriptions.custom[i].enabled = enabled
+        subscriptionsChanged()
+    }
+
+    func removeCustomList(_ id: UUID) {
+        subscriptions.custom.removeAll { $0.id == id }
+        try? FileManager.default.removeItem(at: Self.customFile(id))
+        subscriptionsChanged()
+    }
+
+    enum SubscriptionError: Error { case invalidURL, duplicate, limit, download, storage }
+
+    func addCustomList(_ input: String) async throws {
+        guard let url = FilterSubscriptions.url(from: input) else { throw SubscriptionError.invalidURL }
+        guard !subscriptions.contains(url, builtIns: FilterList.allCases.map(\.url)) else { throw SubscriptionError.duplicate }
+        guard !addingList, subscriptions.custom.count < FilterSubscriptions.maxCustomLists else { throw SubscriptionError.limit }
+        addingList = true
+        defer { addingList = false }
+        guard let result = await Self.fetchCustom(url) else { throw SubscriptionError.download }
+        let fallback = url.lastPathComponent.isEmpty || url.lastPathComponent == "/" ? url.host : url.lastPathComponent
+        let list = CustomFilterSubscription(id: UUID(), url: url, name: result.title ?? fallback ?? url.absoluteString)
+        let saved = await Task.detached(priority: .utility) {
+            Self.storeCustom(result.text, at: Self.customFile(list.id))
+        }.value
+        guard saved else { throw SubscriptionError.storage }
+        subscriptions.custom.append(list)
+        subscriptionsChanged()
+    }
+
+    private func subscriptionsChanged() {
+        guard let data = try? JSONEncoder().encode(subscriptions) else { return }
+        preferences.setString(String(decoding: data, as: UTF8.self), Keys.subscriptions, scope: .standard)
+        Task { await loadLists() }
+    }
+
+    private nonisolated static func customFile(_ id: UUID) -> URL {
+        downloadedFile(.easylist).deletingLastPathComponent().appendingPathComponent("custom-\(id.uuidString).txt")
+    }
+
+    private nonisolated static func storeCustom(_ text: String, at file: URL) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: file, atomically: true, encoding: .utf8)
+            return true
+        } catch { return false }
+    }
+
     func update(_ settings: ContentBlockingSettings) {
         self.settings = settings
         saveSettings(settings)
@@ -388,6 +483,9 @@ final class ContentBlocker {
     /// count on iOS, where WebKit doesn't report what it blocked.
     func blocks(_ url: URL, pageHost: String?) -> Bool {
         guard let host = url.host, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return false }
+        if settings.isOn(.ads, host: pageHost), customDomainLists.contains(where: {
+            $0.blocks(requestHost: host, pageHost: pageHost)
+        }) { return true }
         return lists.contains { entry in
             entry.key.categories.contains { settings.isOn($0, host: pageHost) }
                 && entry.value.blocks(requestHost: host, pageHost: pageHost)
@@ -398,6 +496,9 @@ final class ContentBlocker {
     /// an ad by the lists of a switch that is on for that page.
     func blocksPopup(_ url: URL, openerHost: String?) -> Bool {
         guard let host = url.host, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return false }
+        if settings.isOn(.ads, host: openerHost), customDomainLists.contains(where: {
+            $0.blocksPopup(host: host, openerHost: openerHost)
+        }) { return true }
         return lists.contains { entry in
             entry.key.categories.contains { settings.isOn($0, host: openerHost) }
                 && entry.value.blocksPopup(host: host, openerHost: openerHost)
@@ -445,56 +546,81 @@ final class ContentBlocker {
 
     // MARK: - Lists
 
+    /// One rebuild at a time; a choice changed during compilation supersedes
+    /// the in-flight snapshot. Keep the last working rules until the new set is ready.
     private func loadLists() async {
-        // Each list's text (the copy to use) and its domain rules.
+        requestedBuild += 1
+        guard !applyingLists else { return }
+        applyingLists = true
+        defer { applyingLists = false }
+        while true {
+            let generation = requestedBuild
+            let selected = subscriptions
+            await rebuild(selected, generation: generation)
+            if generation == requestedBuild && selected == subscriptions { return }
+        }
+    }
+
+    private func rebuild(_ selection: FilterSubscriptions, generation: Int) async {
+        let builtIns = FilterList.allCases.filter { !selection.disabledBuiltIns.contains($0.rawValue) }
         var texts: [FilterList: String] = [:]
         var loaded: [FilterList: BlockList] = [:]
-        for list in FilterList.allCases {
+        for list in builtIns {
             guard let read = await Task.detached(priority: .utility, operation: { Self.readList(list) }).value else { continue }
             texts[list] = read.text
             loaded[list] = read.domains
         }
-        lists = loaded
-        lastModified = loaded[.easylist]?.lastModified
-
-        // The ad lists' hiding rules go to the cosmetic engine (adblock-rust).
-        // uBlock Origin's own lists are trusted, as uBO trusts them: their
-        // rules may use uBO's trusted scriptlets. The others may not.
-        let cosmeticLists = FilterList.allCases.filter { $0.categories.contains(.ads) || $0 == .ublockPrivacy }
-        let trusted = cosmeticLists.filter(\.isUBlockOrigin).compactMap { texts[$0] }.joined(separator: "\n")
-        let cosmetic = cosmeticLists.filter { !$0.isUBlockOrigin }.compactMap { texts[$0] }.joined(separator: "\n")
-        if !cosmetic.isEmpty || !trusted.isEmpty {
-            // uBlock Origin's scriptlets, built by CI from a pinned release.
-            let scriptlets = await Task.detached(priority: .utility) {
-                Bundle.main.url(forResource: "scriptlets", withExtension: "json")
-                    .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        var custom: [RuleSource] = []
+        for list in selection.custom where list.enabled {
+            let source = await Task.detached(priority: .utility) { () -> RuleSource? in
+                guard let text = try? String(contentsOf: Self.customFile(list.id), encoding: .utf8) else { return nil }
+                return RuleSource(id: list.id.uuidString, text: text, domains: BlockList.parse(text), isCustom: true)
             }.value
-            CosmeticEngine.shared.load(trusted: trusted, cosmetic, resources: scriptlets)
+            guard let source else { applyFailed = true; return }
+            custom.append(source)
         }
-
+        guard generation == requestedBuild, subscriptions == selection else { return }
         var compiled: [BlockCategory: [WKContentRuleList]] = [:]
         for category in [BlockCategory.ads, .trackers] {
-            let sources = FilterList.allCases.compactMap { list -> RuleSource? in
+            var sources = builtIns.compactMap { list -> RuleSource? in
                 guard list.categories.contains(category), let text = texts[list], let domains = loaded[list] else { return nil }
-                return RuleSource(list: list, text: text, domains: domains)
+                return RuleSource(id: list.rawValue, text: text, domains: domains)
             }
-            guard !sources.isEmpty else { continue }
-            compiled[category] = await Self.ruleLists(for: category, sources)
+            if category == .ads { sources += custom }
+            if !sources.isEmpty {
+                let fresh = await Self.ruleLists(for: category, sources)
+                guard !fresh.isEmpty else { applyFailed = true; return }
+                compiled[category] = fresh
+            }
         }
-        // Swapped in per category, and only when it compiled: a category that
-        // failed keeps the rules it had.
-        for (category, lists) in compiled where !lists.isEmpty {
-            ruleLists[category] = lists
-            preferences.setString(lists.compactMap(\.identifier).joined(separator: "\n"), Keys.compiled(category), scope: .standard)
+        let cosmeticLists = builtIns.filter { $0.categories.contains(.ads) || $0 == .ublockPrivacy }
+        let trusted = cosmeticLists.filter(\.isUBlockOrigin).compactMap { texts[$0] }.joined(separator: "\n")
+        let untrusted = (cosmeticLists.filter { !$0.isUBlockOrigin }.compactMap { texts[$0] } + custom.map(\.text)).joined(separator: "\n")
+        let scripts = await Task.detached(priority: .utility) {
+            Bundle.main.url(forResource: "scriptlets", withExtension: "json")
+                .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        }.value
+        guard generation == requestedBuild, subscriptions == selection else { return }
+        // Also replace the engine when these are empty, rather than leaving hiding
+        // rules or scriptlets from a list that was just switched off in memory.
+        CosmeticEngine.shared.load(trusted: trusted, untrusted, resources: scripts)
+        ruleLists = compiled
+        lists = loaded
+        customDomainLists = custom.map(\.domains)
+        lastModified = loaded[.easylist]?.lastModified
+        for category in [BlockCategory.ads, .trackers] {
+            preferences.setString((compiled[category] ?? []).compactMap(\.identifier).joined(separator: "\n"),
+                                  Keys.compiled(category), scope: .standard)
         }
-        await Self.removeStaleRuleLists(keeping: Set(ruleLists.values.joined().compactMap(\.identifier)))
+        applyFailed = false
+        await Self.removeStaleRuleLists(keeping: Set(compiled.values.joined().compactMap(\.identifier)))
     }
 
-    /// One list's text and domain rules, on its way to a compiled list.
     private struct RuleSource: Sendable {
-        let list: FilterList
+        let id: String
         let text: String
         let domains: BlockList
+        var isCustom = false
     }
 
     /// The copy to use, with its domain rules: the downloaded copy when it is
@@ -530,7 +656,7 @@ final class ContentBlocker {
             var hasher = SHA256()
             hasher.update(data: Data("v\(NetworkFilters.version)".utf8))
             for source in sources {
-                hasher.update(data: Data(source.list.rawValue.utf8))
+                hasher.update(data: Data(source.id.utf8))
                 hasher.update(data: Data(source.text.utf8))
             }
             return hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -586,6 +712,9 @@ final class ContentBlocker {
         // before. Without the frame rules, so they fit in one list.
         NSLog("Content blocking: %@ pattern rules refused, using domain rules only", category.rawValue)
         for index in parts.indices { await store.remove(prefix + String(index)) }
+        // A custom list must never silently downgrade already-working protection
+        // to the domain-only fallback just because WebKit rejects the new set.
+        if sources.contains(where: { $0.isCustom }) { return [] }
         let json = await Task.detached(priority: .utility) { () -> String in
             var seen = Set<String>()
             let blocks = sources.flatMap { $0.domains.blockRules(frames: false) }.filter { seen.insert($0).inserted }
@@ -598,7 +727,7 @@ final class ContentBlocker {
     /// Compiled lists this version no longer uses, so the store doesn't grow
     /// every week.
     private static func removeStaleRuleLists(keeping current: Set<String>) async {
-        guard !current.isEmpty, let store = WKContentRuleListStore.default() else { return }
+        guard let store = WKContentRuleListStore.default() else { return }
         for old in await store.availableIdentifiers() where old.hasPrefix("zsync-") && !current.contains(old) {
             await store.remove(old)
         }
@@ -608,13 +737,13 @@ final class ContentBlocker {
     /// `Last-Modified` from last time). Each new copy that passes replaces its
     /// own file, so one list that fails doesn't hold the others back.
     /// `checked`: at least one server answered; `changed`: a file was replaced.
-    private nonisolated static func downloadLists() async -> (checked: Bool, changed: Bool) {
+    private nonisolated static func downloadLists(_ selected: [FilterList]) async -> (checked: Bool, changed: Bool) {
         let folder = downloadedFile(.easylist).deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let defaults = UserDefaults.standard
         var checked = false
         var changed = false
-        for list in FilterList.allCases {
+        for list in selected {
             let file = downloadedFile(list)
             // Validators only count while the file they describe is there.
             let haveFile = FileManager.default.fileExists(atPath: file.path)
@@ -635,6 +764,37 @@ final class ContentBlocker {
             }
         }
         return (checked, changed)
+    }
+
+    /// Custom URLs use an ephemeral session without cookies/credentials or a
+    /// shared cache. Never forward a request to a non-HTTPS/credentialed URL.
+    private final class SecureListRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            let allowed = request.url.flatMap { FilterSubscriptions.url(from: $0.absoluteString) } != nil
+            completionHandler(allowed ? request : nil)
+        }
+    }
+
+    private nonisolated static func fetchCustom(_ url: URL) async -> (title: String?, text: String)? {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForResource = 45
+        let session = URLSession(configuration: config, delegate: SecureListRedirect(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let limit = FilterSubscriptions.maxCustomBytes
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        request.setValue("text/plain,*/*;q=0.1", forHTTPHeaderField: "Accept")
+        guard let (bytes, response) = try? await session.bytes(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.mimeType?.lowercased() != "text/html", response.expectedContentLength <= Int64(limit),
+              let body = await read(bytes, expected: response.expectedContentLength, limit: limit) else { return nil }
+        return FilterSubscriptions.customRules(body)
     }
 
     private enum FetchResult {
@@ -661,13 +821,13 @@ final class ContentBlocker {
         return .fetched(text: text, etag: newEtag, lastModified: newModified)
     }
 
-    private nonisolated static func read(_ bytes: URLSession.AsyncBytes, expected: Int64) async -> String? {
+    private nonisolated static func read(_ bytes: URLSession.AsyncBytes, expected: Int64, limit: Int = FilterListUpdates.maxBytes) async -> String? {
         var data = Data()
-        data.reserveCapacity(max(0, Int(min(expected, Int64(FilterListUpdates.maxBytes)))))
+        data.reserveCapacity(max(0, Int(min(expected, Int64(limit)))))
         do {
             for try await byte in bytes {
                 data.append(byte)
-                if data.count > FilterListUpdates.maxBytes {
+                if data.count > limit {
                     bytes.task.cancel()
                     return nil
                 }
@@ -687,6 +847,7 @@ final class ContentBlocker {
     // MARK: - Settings storage
 
     private enum Keys {
+        static let subscriptions = "content_blocking_subscriptions_v1"
         static let asked = "content_blocking_setup_asked"
         static let updatedAt = "content_blocking_lists_updated_at"
         /// The compiled lists last in use, one identifier per line.

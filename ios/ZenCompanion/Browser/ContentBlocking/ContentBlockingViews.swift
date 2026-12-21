@@ -81,6 +81,7 @@ private struct BlockingSwitches: View {
 /// The body of the "Content blocking" settings page: the switches for every
 /// site and what feeds them. The page title names it, so no header here.
 struct ContentBlockingSettingsView: View {
+    @State private var managesLists = false
     let scheme: ColorScheme
     private var blocker: ContentBlocker { .shared }
 
@@ -91,6 +92,13 @@ struct ContentBlockingSettingsView: View {
                 isOn: { blocker.settings.isOn($0) },
                 onChange: { category, on in blocker.update(blocker.settings.with(category, on: on)) }
             )
+
+            Button { managesLists = true } label: {
+                Label("Filter lists", systemImage: "list.bullet")
+                    .frame(maxWidth: .infinity, alignment: .leading).padding()
+            }
+            .liftCard(scheme)
+            .sheet(isPresented: $managesLists) { FilterSubscriptionSheet() }
 
             caption
                 .zenFont(13, design: .rounded)
@@ -261,5 +269,70 @@ struct ContentBlockingSetupView: View {
         .frame(maxWidth: .infinity)
         .background(Palette.background(scheme).ignoresSafeArea())
         .interactiveDismissDisabled()
+    }
+}
+
+private struct FilterSubscriptionSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var address = ""
+    @State private var failure: LocalizedStringKey?
+    private var blocker: ContentBlocker { .shared }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Built-in lists") {
+                    ForEach(FilterList.allCases, id: \.self) { list in
+                        Toggle(list.displayName, isOn: Binding(
+                            get: { !blocker.subscriptions.disabledBuiltIns.contains(list.rawValue) },
+                            set: { blocker.setList(list, enabled: $0) }))
+                    }
+                }
+                Section("Custom lists") {
+                    ForEach(blocker.subscriptions.custom) { item in
+                        HStack {
+                            Toggle(isOn: Binding(get: { item.enabled },
+                                set: { blocker.setCustomList(item.id, enabled: $0) })) {
+                                VStack(alignment: .leading) {
+                                    Text(verbatim: item.name)
+                                    Text(verbatim: item.url.host ?? "").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            Button(role: .destructive) { blocker.removeCustomList(item.id) } label: {
+                                Image(systemName: "trash")
+                            }.buttonStyle(.borderless).accessibilityLabel(Text("Remove list"))
+                        }
+                    }
+                    TextField("HTTPS filter list URL", text: $address)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                    Button("Add list") {
+                        let input = address
+                        failure = nil
+                        Task {
+                            do {
+                                try await blocker.addCustomList(input)
+                                if address == input { address = "" }
+                            } catch ContentBlocker.SubscriptionError.duplicate {
+                                failure = "This list is already present."
+                            } catch ContentBlocker.SubscriptionError.limit {
+                                failure = "You can add up to eight custom lists."
+                            } catch ContentBlocker.SubscriptionError.invalidURL {
+                                failure = "Enter an HTTPS URL without a password or fragment."
+                            } catch {
+                                failure = "Could not save this list. Check the URL and use a supported filter list under 4 MB."
+                            }
+                        }
+                    }.disabled(address.isEmpty || blocker.addingList)
+                    if let failure { Text(failure).foregroundStyle(.red) }
+                }
+                Section {
+                    if blocker.addingList || blocker.applyingLists { ProgressView() }
+                    if blocker.applyFailed { Text("Changes could not be applied. Your previous rules are still in use.") }
+                    Text("Custom lists support network rules and simple cosmetic filters, not scripts. Reload open pages after changing lists.")
+                }.font(.footnote)
+            }
+            .navigationTitle("Filter lists")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
     }
 }

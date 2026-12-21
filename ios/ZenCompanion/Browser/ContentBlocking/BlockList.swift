@@ -319,3 +319,92 @@ struct BlockList: Sendable {
         "[" + values.map { "\"*\($0)\"" }.joined(separator: ",") + "]"
     }
 }
+
+/// A personal list has a generated storage key. No URL component ever becomes
+/// a file name, and a custom subscription can never impersonate a built-in.
+struct CustomFilterSubscription: Codable, Equatable, Identifiable, Sendable {
+    let id: UUID
+    let url: URL
+    let name: String
+    var enabled = true
+}
+
+struct FilterSubscriptions: Codable, Equatable, Sendable {
+    var disabledBuiltIns: Set<String> = []
+    var custom: [CustomFilterSubscription] = []
+    static let maxCustomLists = 8
+    static let maxCustomBytes = 4 * 1024 * 1024
+
+    static func url(from input: String) -> URL? {
+        let s = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, s.utf8.count <= 4096,
+              s.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              var c = URLComponents(string: s), c.scheme?.lowercased() == "https",
+              let host = c.host, !host.isEmpty, c.user == nil, c.password == nil, c.fragment == nil
+        else { return nil }
+        c.scheme = "https"
+        c.host = host.lowercased()
+        if c.port == 443 { c.port = nil }
+        if c.path.isEmpty { c.path = "/" }
+        return c.url
+    }
+
+    /// Keep a deliberately small, data-only subset for user-supplied lists.
+    /// No includes, scriptlets, procedural selectors, HTML filters or resources.
+    /// Bundled lists still use the full, existing trusted/untrusted paths.
+    static func customRules(_ raw: String) -> (title: String?, text: String)? {
+        guard !raw.isEmpty, raw.utf8.count <= maxCustomBytes, !raw.contains("\0") else { return nil }
+        let start = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !start.hasPrefix("<"), !start.hasPrefix("{"), !start.hasPrefix("[{") else { return nil }
+        var title: String?
+        var lines: [String] = []
+        var sawRule = false
+        // Never reinterpret a conditional/foreign dialect by stripping its guards.
+        var ifDepth = 0
+        raw.enumerateLines { rawLine, _ in
+            let l = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if l.hasPrefix("!#if") { ifDepth += 1; return }
+            if l.hasPrefix("!#endif") { ifDepth = max(0, ifDepth - 1); return }
+            guard ifDepth == 0, !l.isEmpty, l.utf8.count <= 4096 else { return }
+            if l.lowercased().hasPrefix("! title:") && title == nil {
+                let name = String(l.dropFirst(8)).trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty { title = String(name.prefix(80)) }
+            }
+            guard !l.hasPrefix("!"), !l.hasPrefix("["), !l.contains("<"), !l.contains(">") else { return }
+            // Only ordinary CSS class/id selectors may enter the cosmetic engine.
+            for separator in ["#@#", "##"] {
+                if let range = l.range(of: separator) {
+                    let domains = l[..<range.lowerBound]
+                    let selector = l[range.upperBound...]
+                    guard domains.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".,-_~".contains($0)) }),
+                          selector.first == "." || selector.first == "#", selector.count > 1,
+                          selector.dropFirst().allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_".contains($0)) })
+                    else { return }
+                    lines.append(l)
+                    sawRule = true
+                    return
+                }
+            }
+            // Recognise common domain, path and URL rules, not arbitrary text or
+            // another list format accidentally fetched as HTTP 200.
+            guard !l.contains("#"), !l.contains(" "), !l.contains("\t"),
+                  l.hasPrefix("||") || l.hasPrefix("@@||") || l.hasPrefix("|http") ||
+                  l.hasPrefix("@@|http") || l.hasPrefix("/") || l.hasPrefix("*")
+            else { return }
+            let domain = BlockList.parse(l)
+            let supported = domain.ruleCount > 0 || !domain.popupOnly.isEmpty ||
+                !domain.allowedEverywhere.isEmpty || !domain.allowedFirstParty.isEmpty ||
+                !domain.allowedOn.isEmpty || !domain.allowedPages.isEmpty ||
+                NetworkFilters.convert(l) != nil
+            if supported { lines.append(l); sawRule = true }
+        }
+        guard sawRule, ifDepth == 0 else { return nil }
+        return (title, lines.joined(separator: "\n"))
+    }
+
+    func contains(_ url: URL, builtIns: [URL]) -> Bool {
+        let key = Self.url(from: url.absoluteString)
+        return custom.contains { Self.url(from: $0.url.absoluteString) == key }
+            || builtIns.contains { Self.url(from: $0.absoluteString) == key }
+    }
+}
