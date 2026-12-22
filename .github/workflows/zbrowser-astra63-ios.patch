@@ -678,6 +678,189 @@ index 48b383d79bff279676ce170d8b6bcc92951bf0d3..c1b7266e1d29018cad181a6b632b5fcf
 +        }
 +    }
 +}
+diff --git a/ios/ZenCompanion/Browser/MiniBrowserView.swift b/ios/ZenCompanion/Browser/MiniBrowserView.swift
+index 50fbdbb1d4a86508153fd2aa6e62ece4fd4ef58b..c450973e270a27e687603e08e5f61f2214cc911b 100644
+--- a/ios/ZenCompanion/Browser/MiniBrowserView.swift
++++ b/ios/ZenCompanion/Browser/MiniBrowserView.swift
+@@ -440,14 +440,16 @@ struct MiniBrowserView: View {
+             pageFrame = $0
+             paneWidth = $0.width
+         }
+-        .zIndex(pageFloats ? 2 : 0)
+     }
+ 
+     /// Bottom to top: the page, the overview, the picture flying between
+     /// them, and the chrome.
+     private var layers: some View {
+         ZStack {
+-            pageLayer
++            // Keep the two large, stable subtrees out of the stack's tuple
++            // metadata. Their z-order still belongs to this ZStack.
++            AnyView(pageLayer)
++                .zIndex(pageFloats ? 2 : 0)
+ 
+             if showOverview {
+                 overview
+@@ -570,7 +572,7 @@ struct MiniBrowserView: View {
+             newPageFlightLayer
+                 .zIndex(5.5)
+ 
+-            chrome
++            AnyView(chrome)
+                 // Private pages wear the dark chrome, with the system's
+                 // own white for its glyphs; the overview keeps the app's look.
+                 .environment(\.colorScheme, privateChrome ? .dark : scheme)
+@@ -594,7 +596,9 @@ struct MiniBrowserView: View {
+     /// The layers and what follows them as the page changes, apart from
+     /// `body`: older compilers can't type-check it all as one.
+     private var stage: some View {
+-        layers
++        // A separate "some View" getter still expands the entire layer tuple
++        // when Swift decodes the frame's type at launch. Bound it here.
++        AnyView(layers)
+         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+         .animation(.easeOut(duration: 0.2), value: privateSectionCovered)
+         .onChange(of: privateSectionCovered) { _, covered in
+@@ -654,74 +658,79 @@ struct MiniBrowserView: View {
+             transaction.disablesAnimations = true
+             withTransaction(transaction) { privateCoverFade = 0 }
+         }
+-        // A video in fullscreen reaches every edge: sideways, the safe
+-        // areas left and right were black bars beside the picture.
+     }
+ 
+-    /// Bottom to top: the page, the overview, the picture flying between them,
+-    /// and the chrome. The dock stays on top of it all, so a page zooming into
+-    /// its card passes under the buttons, never over them.
+-    var body: some View {
+-        NavigationStack {
+-            stage
+-            .ignoresSafeArea(edges: model.videoFullscreen ? .all : .bottom)
+-            .ignoresSafeArea(.keyboard)
+-            .presentationBackground(pages.active == nil ? Palette.background(scheme) : barBackground)
+-            .modifier(BrowserDialogPresenter(model: model))
+-            .modifier(BrowserHistoryPresenter(isPresented: $historyShown, onOpen: openVisit))
+-            .confirmationDialog(
+-                Text("kept.close_all_title"),
+-                isPresented: $confirmCloseAll,
+-                titleVisibility: .visible
+-            ) {
+-                Button(role: .destructive) {
+-                    withAnimation(.spring(duration: 0.3, bounce: 0)) { pages.closeAll() }
+-                } label: {
+-                    Text("kept.close_all")
+-                }
+-            } message: {
+-                Text("kept.close_all_message")
++    // Keep presentation metadata separate from the outer navigation and
++    // lifecycle modifiers. The same view occupies each boundary on updates.
++    private var presentedStage: some View {
++        AnyView(stage)
++        // Fullscreen video reaches the edges in landscape.
++        .ignoresSafeArea(edges: model.videoFullscreen ? .all : .bottom)
++        .ignoresSafeArea(.keyboard)
++        .presentationBackground(pages.active == nil ? Palette.background(scheme) : barBackground)
++        .modifier(BrowserDialogPresenter(model: model))
++        .modifier(BrowserHistoryPresenter(isPresented: $historyShown, onOpen: openVisit))
++        .confirmationDialog(
++            Text("kept.close_all_title"),
++            isPresented: $confirmCloseAll,
++            titleVisibility: .visible
++        ) {
++            Button(role: .destructive) {
++                withAnimation(.spring(duration: 0.3, bounce: 0)) { pages.closeAll() }
++            } label: {
++                Text("kept.close_all")
+             }
+-            // A hardware keyboard's shortcuts, as in Safari on iPad. Holding ⌘
+-            // lists them.
+-            .background { keyCommands }
+-            .sheet(item: $sendTarget) { SendToDeviceSheet(target: $0) }
+-            // A userscript to look at before it's installed.
+-            .sheet(item: Binding(
+-                get: { model.userScriptReview },
+-                set: { model.userScriptReview = $0 }
+-            )) { draft in
+-                UserScriptReviewView(draft: draft, scheme: scheme) {
+-                    model.installReviewedUserScript(draft)
+-                } cancel: {
+-                    model.userScriptReview = nil
+-                }
++        } message: {
++            Text("kept.close_all_message")
++        }
++        // A hardware keyboard's shortcuts, as in Safari on iPad. Holding ⌘
++        // lists them.
++        .background { keyCommands }
++        .sheet(item: $sendTarget) { SendToDeviceSheet(target: $0) }
++        // A userscript to look at before it's installed.
++        .sheet(item: Binding(
++            get: { model.userScriptReview },
++            set: { model.userScriptReview = $0 }
++        )) { draft in
++            UserScriptReviewView(draft: draft, scheme: scheme) {
++                model.installReviewedUserScript(draft)
++            } cancel: {
++                model.userScriptReview = nil
+             }
+-            .sheet(isPresented: $showDownloads) {
+-                DownloadsPanel { url in
+-                    showDownloads = false
+-                    Task { @MainActor in
+-                        try? await Task.sleep(for: .milliseconds(350))
+-                        openNewPage(url: url)
+-                    }
++        }
++        .sheet(isPresented: $showDownloads) {
++            DownloadsPanel { url in
++                showDownloads = false
++                Task { @MainActor in
++                    try? await Task.sleep(for: .milliseconds(350))
++                    openNewPage(url: url)
+                 }
+             }
+-            // The page's videos and file links, to download.
+-            .sheet(isPresented: Binding(
+-                get: { model.showsPageMedia },
+-                set: { model.showsPageMedia = $0 }
+-            )) {
+-                PageMediaSheet(model: model)
+-            }
+-            .sheet(isPresented: $showBookmarks) {
+-                // The sheet goes first, then the bookmark flies in as a new page.
+-                RaindropBookmarksSheet { url in
+-                    Task { @MainActor in
+-                        try? await Task.sleep(for: .milliseconds(350))
+-                        openNewPage(url: url)
+-                    }
++        }
++        // The page's videos and file links, to download.
++        .sheet(isPresented: Binding(
++            get: { model.showsPageMedia },
++            set: { model.showsPageMedia = $0 }
++        )) {
++            PageMediaSheet(model: model)
++        }
++        .sheet(isPresented: $showBookmarks) {
++            // The sheet goes first, then the bookmark flies in as a new page.
++            RaindropBookmarksSheet { url in
++                Task { @MainActor in
++                    try? await Task.sleep(for: .milliseconds(350))
++                    openNewPage(url: url)
+                 }
+             }
++        }
++    }
++
++    /// Bottom to top: the page, the overview, the picture flying between them,
++    /// and the chrome. The dock stays on top of it all, so a page zooming into
++    /// its card passes under the buttons, never over them.
++    var body: some View {
++        NavigationStack {
++            AnyView(presentedStage)
+             .modifier(PageSwipeWatch(swipe: swipe) { offset in
+                 if offset < 0, pages.neighbours.next == nil, !revealingNewPage { revealingNewPage = true }
+             })
 diff --git a/ios/ZenCompanion/Settings/SettingsSearch.swift b/ios/ZenCompanion/Settings/SettingsSearch.swift
 index 8a41626222423fb37d138e8cde86c187ccb2b5cf..ce6ba5c4ae91e4191614f54dacffbcec9660050c 100644
 --- a/ios/ZenCompanion/Settings/SettingsSearch.swift
@@ -740,3 +923,49 @@ index 3429fcacdd83134a2386103b737e68d02f15b1cd..39cb49ae1d82b993e785ac19e45bfd0c
      private let sample = """
      [Adblock Plus 2.0]
      ! Version: 202610242150
+diff --git a/ios/ZenCompanionTests/App/OpenPagesTests.swift b/ios/ZenCompanionTests/App/OpenPagesTests.swift
+index 3e8bf00f494d9b9cd157b015ba57331cf6aaf43c..0bdafe5d50381fcd0b2f34a1588a0483c3032d2c 100644
+--- a/ios/ZenCompanionTests/App/OpenPagesTests.swift
++++ b/ios/ZenCompanionTests/App/OpenPagesTests.swift
+@@ -1,3 +1,5 @@
++import SwiftUI
++import UIKit
+ import WebKit
+ import XCTest
+ 
+@@ -34,6 +36,35 @@ final class OpenPagesTests: XCTestCase {
+         return preferences
+     }
+ 
++    // Exercise the first browser frame, including NavigationStack and the
++    // actual page host. Constructing the view value alone never runs stage.
++    func testBrowserLaunchRendersActiveWebView() async throws {
++        let pages = store()
++        pages.resumeOrOpenBlank()
++        let webView = try XCTUnwrap(pages.active?.model.webView)
++        let space = ZenCompanion.ZenSpace(id: "launch", name: "Launch")
++        let browser = MiniBrowserView(pages: pages, space: space, allSpaces: [space],
++                                      canSave: false, onDismiss: {})
++        let host = UIHostingController(rootView: browser)
++        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
++        let window = UIWindow(windowScene: scene)
++        window.rootViewController = host
++        window.isHidden = false
++        defer {
++            window.isHidden = true
++            window.rootViewController = nil
++        }
++
++        for _ in 0..<100 {
++            window.layoutIfNeeded()
++            host.view.layoutIfNeeded()
++            if webView.window === window && !webView.bounds.isEmpty { break }
++            try await Task.sleep(for: .milliseconds(20))
++        }
++        XCTAssertTrue(webView.window === window)
++        XCTAssertFalse(webView.bounds.isEmpty)
++    }
++
+     // MARK: - Like any browser
+ 
+     func testKeptPageLosesItsWayBackWhenItsOpenerGoesWithTheBrowser() {
