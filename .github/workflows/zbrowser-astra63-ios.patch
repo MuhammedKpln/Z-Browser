@@ -1,0 +1,742 @@
+diff --git a/ios/Shared/Localizable.xcstrings b/ios/Shared/Localizable.xcstrings
+index 219ab3c5f21b474eb1a69d36caeecdd9192b72f6..085931b53cfc369d59915ccf8788223867a33cb2 100644
+--- a/ios/Shared/Localizable.xcstrings
++++ b/ios/Shared/Localizable.xcstrings
+@@ -19528,6 +19528,58 @@
+         }
+       }
+     },
++    "Filter lists": {
++      "localizations": {
++        "de": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Filterlisten"
++          }
++        },
++        "en": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Filter lists"
++          }
++        },
++        "es": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Listas de filtros"
++          }
++        },
++        "fr": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Listes de filtres"
++          }
++        },
++        "it": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Elenchi di filtri"
++          }
++        },
++        "pt-BR": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Listas de filtros"
++          }
++        },
++        "ru": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Списки фильтров"
++          }
++        },
++        "zh-Hans": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "过滤列表"
++          }
++        }
++      }
++    },
+     "Find videos on pages": {
+       "localizations": {
+         "de": {
+@@ -36818,7 +36870,7 @@
+         "en": {
+           "stringUnit": {
+             "state": "translated",
+-            "value": "Ad and tracker lists by EasyList, updated weekly. Last update: %@. Cookie banners are handled by DuckDuckGo’s autoconsent."
++            "value": "Enabled built-in lists are checked daily. EasyList date: %@. Cookie banners are handled by DuckDuckGo’s autoconsent."
+           }
+         },
+         "es": {
+@@ -36870,7 +36922,7 @@
+         "en": {
+           "stringUnit": {
+             "state": "translated",
+-            "value": "Ad and tracker lists by EasyList, updated weekly. Cookie banners are handled by DuckDuckGo’s autoconsent."
++            "value": "Enabled built-in lists are checked daily. Cookie banners are handled by DuckDuckGo’s autoconsent."
+           }
+         },
+         "es": {
+diff --git a/ios/Shared/UI/IrisTheme.swift b/ios/Shared/UI/IrisTheme.swift
+index b05e44d348de1487c8988235a9a36698504875f3..b05caff4330db5695e1da524b3fde5c3e9668978 100644
+--- a/ios/Shared/UI/IrisTheme.swift
++++ b/ios/Shared/UI/IrisTheme.swift
+@@ -4,8 +4,8 @@ import UIKit
+ 
+ // MARK: - Themes
+ 
+-/// The app's colour themes. Iris Twilight is the default; Classic keeps the
+-/// grey look the app had before 3.0, with its monochrome icons.
++/// Default to the pre-3.0 Classic palette and its muted green accents.
++/// A theme selected in Appearance takes precedence.
+ enum AppTheme: String, CaseIterable, Identifiable {
+     case irisTwilight
+     case midnightOrchid
+@@ -134,7 +134,7 @@ final class ThemeStore {
+ 
+     private init() {
+         theme = AppGroup.defaults.string(forKey: AppTheme.storageKey)
+-            .flatMap(AppTheme.init(rawValue:)) ?? .irisTwilight
++            .flatMap(AppTheme.init(rawValue:)) ?? .classic
+     }
+ }
+ 
+diff --git a/ios/ZenCompanion/Browser/ContentBlocking/ContentBlocking.swift b/ios/ZenCompanion/Browser/ContentBlocking/ContentBlocking.swift
+index c60f773887c844925344ded2bf930a7e7c5308cf..b1e73ca6a4e0ecf1615043ced523aeb632b819d2 100644
+--- a/ios/ZenCompanion/Browser/ContentBlocking/ContentBlocking.swift
++++ b/ios/ZenCompanion/Browser/ContentBlocking/ContentBlocking.swift
+@@ -89,7 +89,79 @@ enum BlockingCard: Equatable {
+     }
+ }
+ 
+-/// One of the two filter lists, as shipped and as downloaded.
++/// Local lookup only. The regional list goes through the same domain-only
++/// importer as a pasted URL, and appears in the same collection for removal.
++struct RegionalFilter: Equatable {
++    let name: String
++    let address: String
++
++    static func recommendation(for region: String?) -> RegionalFilter? {
++        func adGuard(_ language: String, _ id: Int) -> RegionalFilter {
++            RegionalFilter(name: "AdGuard \(language)",
++                           address: "https://filters.adtidy.org/extension/ublock/filters/\(id).txt")
++        }
++        switch region?.uppercased() {
++        case "SE":
++            return RegionalFilter(name: "Frellwit's Swedish Filter",
++                address: "https://raw.githubusercontent.com/lassekongo83/Frellwits-filter-lists/master/Frellwits-Swedish-Filter.txt")
++        case "TR": return adGuard("Turkish", 13)
++        case "DE", "AT": return adGuard("German", 6)
++        case "JP": return adGuard("Japanese", 7)
++        case "NL": return adGuard("Dutch", 8)
++        case "ES", "PT", "BR": return adGuard("Spanish/Portuguese", 9)
++        case "FR": return adGuard("French", 16)
++        default: return nil
++        }
++    }
++
++    func isAdded(to custom: [String]) -> Bool {
++        custom.contains { value in
++            guard var parts = URLComponents(string: value) else { return false }
++            parts.scheme = parts.scheme?.lowercased()
++            parts.host = parts.host?.lowercased()
++            if parts.port == 443 { parts.port = nil }
++            return parts.string == address
++        }
++    }
++}
++
++/// Only literal whole-domain blocks are imported. No scriptlets, CSS or options.
++enum CustomFilter {
++    static let maximumLists = 8
++
++    static func url(_ address: String) -> URL? {
++        guard address.utf8.count <= 2048, !address.contains(where: { $0.isWhitespace }),
++              let url = URL(string: address), url.scheme?.lowercased() == "https",
++              url.host?.isEmpty == false, url.user == nil, url.password == nil, url.fragment == nil,
++              !FilterList.allCases.contains(where: { $0.url == url }) else { return nil }
++        return url
++    }
++
++    static func rules(_ text: String) -> String? {
++        var lines: [String] = []
++        text.enumerateLines { raw, stop in
++            let line = raw.trimmingCharacters(in: .whitespaces)
++            guard line.utf8.count <= 257, line.hasPrefix("||"), line.hasSuffix("^") else { return }
++            let host = line.dropFirst(2).dropLast()
++            guard host.contains("."), !host.hasPrefix("."), !host.hasSuffix("."), !host.contains(".."),
++                  host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) })
++            else { return }
++            lines.append(line)
++            stop = lines.count > 100_000
++        }
++        return (1...100_000).contains(lines.count) ? lines.joined(separator: "\n") : nil
++    }
++}
++
++private final class DirectDownload: NSObject, URLSessionTaskDelegate {
++    func urlSession(_ session: URLSession, task: URLSessionTask,
++                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
++                    completionHandler: @escaping (URLRequest?) -> Void) {
++        completionHandler(nil)
++    }
++}
++
++/// Built-in lists, as shipped and as downloaded.
+ enum FilterList: String, CaseIterable, Sendable {
+     case easylist
+     case easyprivacy
+@@ -293,6 +365,79 @@ final class ContentBlocker {
+     /// The ad list's own date, for the caption in Settings.
+     private(set) var lastModified: String?
+ 
++    private(set) var disabled = Set<String>()
++    private(set) var custom: [String] = []
++    private(set) var importingAddress: String?
++    private(set) var failedImport: String?
++    var importing: Bool { importingAddress != nil }
++    private(set) var applying = false
++    private(set) var listError: String?
++    @ObservationIgnored private var customRules: [BlockList] = []
++    @ObservationIgnored private var pendingReload = false
++
++    func enable(_ list: FilterList, on: Bool) {
++        if on { disabled.remove(list.rawValue) } else { disabled.insert(list.rawValue) }
++        selectionChanged()
++    }
++
++    private func selectionChanged() {
++        listError = nil
++        failedImport = nil
++        preferences.setString(disabled.sorted().joined(separator: "\n"), Keys.disabled, scope: .standard)
++        preferences.setString(custom.joined(separator: "\n"), Keys.custom, scope: .standard)
++        // A restart during compilation must not restore the previous selection.
++        for category in [BlockCategory.ads, .trackers] {
++            preferences.setString("", Keys.compiled(category), scope: .standard)
++        }
++        Task { await loadLists() }
++    }
++
++    private nonisolated static func customFile(_ address: String) -> URL {
++        let id = SHA256.hash(data: Data(address.utf8)).map { String(format: "%02x", $0) }.joined()
++        return downloadedFile(.easylist).deletingLastPathComponent().appendingPathComponent(id + ".txt")
++    }
++
++    func removeCustom(_ address: String) {
++        let file = Self.customFile(address)
++        do {
++            if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
++            custom.removeAll { $0 == address }
++            selectionChanged()
++        } catch { listError = "Could not remove the saved list." }
++    }
++
++    func addCustom(_ input: String) async {
++        guard !importing else { return }
++        let address = input.trimmingCharacters(in: .whitespacesAndNewlines)
++        failedImport = nil
++        guard let url = CustomFilter.url(address), !custom.contains(address), custom.count < CustomFilter.maximumLists else {
++            listError = "Use a new direct HTTPS URL (up to 8 lists)."
++            return
++        }
++        importingAddress = address
++        listError = nil
++        defer { importingAddress = nil }
++        guard await Self.importList(url, to: Self.customFile(address)) else {
++            failedImport = address
++            listError = "Could not import the list. Check the URL, rules and storage."
++            return
++        }
++        custom.append(address)
++        selectionChanged()
++    }
++
++    private nonisolated static func importList(_ url: URL, to file: URL) async -> Bool {
++        let session = URLSession(configuration: .ephemeral, delegate: DirectDownload(), delegateQueue: nil)
++        defer { session.invalidateAndCancel() }
++        guard case let .fetched(text, _, _) = await fetch(url, etag: nil, lastModified: nil, session: session),
++              let rules = CustomFilter.rules(text) else { return false }
++        do {
++            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
++            try rules.write(to: file, atomically: true, encoding: .utf8)
++            return true
++        } catch { return false }
++    }
++
+     @ObservationIgnored private var lists: [FilterList: BlockList] = [:]
+     @ObservationIgnored private var ruleLists: [BlockCategory: [WKContentRuleList]] = [:]
+     @ObservationIgnored private var consentBundle: String?
+@@ -309,6 +454,8 @@ final class ContentBlocker {
+         guard !started else { return }
+         started = true
+         settings = loadSettings()
++        disabled = Set(preferences.string(Keys.disabled, scope: .standard)?.split(separator: "\n").map(String.init) ?? [])
++        custom = preferences.string(Keys.custom, scope: .standard)?.split(separator: "\n").map(String.init) ?? []
+         asked = preferences.bool(Keys.asked, scope: .standard)
+         Task {
+             // The lists compiled last time, at once: pages are protected from
+@@ -345,7 +492,7 @@ final class ContentBlocker {
+         guard settings.ads || settings.trackers, FilterListUpdates.isDue(lastUpdate: last, now: Date()) else { return }
+         updating = true
+         defer { updating = false }
+-        let result = await Self.downloadLists()
++        let result = await Self.downloadLists(disabled: disabled)
+         // Checked, even when nothing changed: the next check is a day later.
+         if result.checked {
+             preferences.setString(String(Date().timeIntervalSince1970), Keys.updatedAt, scope: .standard)
+@@ -388,6 +535,7 @@ final class ContentBlocker {
+     /// count on iOS, where WebKit doesn't report what it blocked.
+     func blocks(_ url: URL, pageHost: String?) -> Bool {
+         guard let host = url.host, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return false }
++        if settings.isOn(.ads, host: pageHost), customRules.contains(where: { $0.blocks(requestHost: host, pageHost: pageHost) }) { return true }
+         return lists.contains { entry in
+             entry.key.categories.contains { settings.isOn($0, host: pageHost) }
+                 && entry.value.blocks(requestHost: host, pageHost: pageHost)
+@@ -398,6 +546,7 @@ final class ContentBlocker {
+     /// an ad by the lists of a switch that is on for that page.
+     func blocksPopup(_ url: URL, openerHost: String?) -> Bool {
+         guard let host = url.host, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return false }
++        if settings.isOn(.ads, host: openerHost), customRules.contains(where: { $0.blocksPopup(host: host, openerHost: openerHost) }) { return true }
+         return lists.contains { entry in
+             entry.key.categories.contains { settings.isOn($0, host: openerHost) }
+                 && entry.value.blocksPopup(host: host, openerHost: openerHost)
+@@ -484,44 +633,70 @@ final class ContentBlocker {
+     // MARK: - Lists
+ 
+     private func loadLists() async {
++        if applying { pendingReload = true; return }
++        applying = true
++        defer { applying = false }
++        repeat {
++            pendingReload = false
++            await rebuild(disabled: disabled, addresses: custom)
++        } while pendingReload
++    }
++
++    private func rebuild(disabled: Set<String>, addresses: [String]) async {
++        let imports = await Task.detached(priority: .utility) {
++            addresses.compactMap { address -> RuleSource? in
++                guard let text = try? String(contentsOf: Self.customFile(address), encoding: .utf8),
++                      let rules = CustomFilter.rules(text) else { return nil }
++                return RuleSource(id: address, text: rules, domains: BlockList.parse(rules))
++            }
++        }.value
++        if imports.count != addresses.count { listError = "A saved list could not be read. Remove and add it again." }
+         // Each list's text (the copy to use) and its domain rules.
+         var texts: [FilterList: String] = [:]
+         var loaded: [FilterList: BlockList] = [:]
+-        for list in FilterList.allCases {
++        for list in FilterList.allCases where !disabled.contains(list.rawValue) {
+             guard let read = await Task.detached(priority: .utility, operation: { Self.readList(list) }).value else { continue }
+             texts[list] = read.text
+             loaded[list] = read.domains
+         }
+-        lists = loaded
+-        lastModified = loaded[.easylist]?.lastModified
++        guard !pendingReload else { return }
+ 
+         // The ad lists' hiding rules go to the cosmetic engine (adblock-rust).
+         // uBlock Origin's own lists are trusted, as uBO trusts them: their
+         // rules may use uBO's trusted scriptlets. The others may not.
+         let cosmeticLists = FilterList.allCases.filter { $0.categories.contains(.ads) || $0 == .ublockPrivacy }
+         let trusted = cosmeticLists.filter(\.isUBlockOrigin).compactMap { texts[$0] }.joined(separator: "\n")
+-        let cosmetic = cosmeticLists.filter { !$0.isUBlockOrigin }.compactMap { texts[$0] }.joined(separator: "\n")
+-        if !cosmetic.isEmpty || !trusted.isEmpty {
++        let cosmetic = (cosmeticLists.filter { !$0.isUBlockOrigin }.compactMap { texts[$0] } + imports.map(\.text)).joined(separator: "\n")
++        do {
+             // uBlock Origin's scriptlets, built by CI from a pinned release.
+             let scriptlets = await Task.detached(priority: .utility) {
+                 Bundle.main.url(forResource: "scriptlets", withExtension: "json")
+                     .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+             }.value
++            guard !pendingReload else { return }
+             CosmeticEngine.shared.load(trusted: trusted, cosmetic, resources: scriptlets)
+         }
+ 
+         var compiled: [BlockCategory: [WKContentRuleList]] = [:]
+         for category in [BlockCategory.ads, .trackers] {
+-            let sources = FilterList.allCases.compactMap { list -> RuleSource? in
++            var sources = FilterList.allCases.compactMap { list -> RuleSource? in
+                 guard list.categories.contains(category), let text = texts[list], let domains = loaded[list] else { return nil }
+-                return RuleSource(list: list, text: text, domains: domains)
++                return RuleSource(id: list.rawValue, text: text, domains: domains)
+             }
+-            guard !sources.isEmpty else { continue }
+-            compiled[category] = await Self.ruleLists(for: category, sources)
++            if category == .ads { sources += imports }
++            guard !sources.isEmpty else { compiled[category] = []; continue }
++            let result = await Self.ruleLists(for: category, sources)
++            guard !pendingReload else { return }
++            if result.isEmpty {
++                listError = "WebKit could not apply a list. Previous network rules remain active."
++            } else { compiled[category] = result }
+         }
++        lists = loaded
++        customRules = imports.map(\.domains)
++        lastModified = loaded[.easylist]?.lastModified
+         // Swapped in per category, and only when it compiled: a category that
+         // failed keeps the rules it had.
+-        for (category, lists) in compiled where !lists.isEmpty {
++        for (category, lists) in compiled {
+             ruleLists[category] = lists
+             preferences.setString(lists.compactMap(\.identifier).joined(separator: "\n"), Keys.compiled(category), scope: .standard)
+         }
+@@ -530,7 +705,7 @@ final class ContentBlocker {
+ 
+     /// One list's text and domain rules, on its way to a compiled list.
+     private struct RuleSource: Sendable {
+-        let list: FilterList
++        let id: String
+         let text: String
+         let domains: BlockList
+     }
+@@ -568,7 +743,7 @@ final class ContentBlocker {
+             var hasher = SHA256()
+             hasher.update(data: Data("v\(NetworkFilters.version)".utf8))
+             for source in sources {
+-                hasher.update(data: Data(source.list.rawValue.utf8))
++                hasher.update(data: Data(source.id.utf8))
+                 hasher.update(data: Data(source.text.utf8))
+             }
+             return hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+@@ -646,13 +821,13 @@ final class ContentBlocker {
+     /// `Last-Modified` from last time). Each new copy that passes replaces its
+     /// own file, so one list that fails doesn't hold the others back.
+     /// `checked`: at least one server answered; `changed`: a file was replaced.
+-    private nonisolated static func downloadLists() async -> (checked: Bool, changed: Bool) {
++    private nonisolated static func downloadLists(disabled: Set<String>) async -> (checked: Bool, changed: Bool) {
+         let folder = downloadedFile(.easylist).deletingLastPathComponent()
+         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+         let defaults = UserDefaults.standard
+         var checked = false
+         var changed = false
+-        for list in FilterList.allCases {
++        for list in FilterList.allCases where !disabled.contains(list.rawValue) {
+             let file = downloadedFile(list)
+             // Validators only count while the file they describe is there.
+             let haveFile = FileManager.default.fileExists(atPath: file.path)
+@@ -683,12 +858,12 @@ final class ContentBlocker {
+ 
+     /// The body as text, or nil on any failure. Reading stops at the size
+     /// limit, so a broken server can't fill memory.
+-    private nonisolated static func fetch(_ url: URL, etag: String?, lastModified: String?) async -> FetchResult {
++    private nonisolated static func fetch(_ url: URL, etag: String?, lastModified: String?, session: URLSession = .shared) async -> FetchResult {
+         var request = URLRequest(url: url, timeoutInterval: 30)
+         request.cachePolicy = .reloadIgnoringLocalCacheData
+         if let etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+         if let lastModified { request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since") }
+-        guard let (bytes, response) = try? await URLSession.shared.bytes(for: request),
++        guard let (bytes, response) = try? await session.bytes(for: request),
+               let http = response as? HTTPURLResponse else { return .failed }
+         if http.statusCode == 304 { return .notModified }
+         guard http.statusCode == 200,
+@@ -725,6 +900,8 @@ final class ContentBlocker {
+     // MARK: - Settings storage
+ 
+     private enum Keys {
++        static let disabled = "content_blocking_disabled_lists"
++        static let custom = "content_blocking_custom_lists"
+         static let asked = "content_blocking_setup_asked"
+         static let updatedAt = "content_blocking_lists_updated_at"
+         /// The compiled lists last in use, one identifier per line.
+diff --git a/ios/ZenCompanion/Browser/ContentBlocking/ContentBlockingViews.swift b/ios/ZenCompanion/Browser/ContentBlocking/ContentBlockingViews.swift
+index 48b383d79bff279676ce170d8b6bcc92951bf0d3..c1b7266e1d29018cad181a6b632b5fcf7fda9775 100644
+--- a/ios/ZenCompanion/Browser/ContentBlocking/ContentBlockingViews.swift
++++ b/ios/ZenCompanion/Browser/ContentBlocking/ContentBlockingViews.swift
+@@ -92,6 +92,17 @@ struct ContentBlockingSettingsView: View {
+                 onChange: { category, on in blocker.update(blocker.settings.with(category, on: on)) }
+             )
+ 
++            NavigationLink {
++                FilterListsPage(scheme: scheme)
++            } label: {
++                SettingsRow(title: "Filter lists", systemImage: "line.3.horizontal.decrease.circle", scheme: scheme) {
++                    SettingsChevron(scheme: scheme)
++                }
++            }
++            .buttonStyle(PressedButtonStyle())
++            .liftCard(scheme)
++            .accessibilityIdentifier("settings.filterLists")
++
+             caption
+                 .zenFont(13, design: .rounded)
+                 .foregroundStyle(Palette.ink(scheme).opacity(0.6))
+@@ -107,6 +118,194 @@ struct ContentBlockingSettingsView: View {
+     }
+ }
+ 
++private struct FilterListsPage: View {
++    let scheme: ColorScheme
++    private var blocker: ContentBlocker { .shared }
++    @State private var address = ""
++    @FocusState private var editingAddress: Bool
++
++    var body: some View {
++        SettingsSubpage(title: "Filter lists", scheme: scheme) {
++            if let regional = regionalList {
++                recommendation(regional)
++            }
++
++            SettingsSection(title: "Built-in lists", scheme: scheme) {
++                VStack(spacing: 0) {
++                    ForEach(FilterList.allCases, id: \.rawValue) { list in
++                        if list != FilterList.allCases.first { SettingsHairline(scheme: scheme) }
++                        SettingsToggleRow(
++                            title: LocalizedStringKey(list.displayName),
++                            systemImage: list.categories.count > 1 ? "shield" : (list.categories.first?.symbol ?? "shield"),
++                            scheme: scheme,
++                            subtitle: list.categories.count > 1 ? LocalizedStringKey("Ads and trackers") : list.categories.first?.title,
++                            isOn: Binding(
++                                get: { !blocker.disabled.contains(list.rawValue) },
++                                set: { blocker.enable(list, on: $0) }
++                            )
++                        )
++                    }
++                }
++                .liftCard(scheme)
++                if blocker.applying { progress("Applying filters…") }
++            }
++
++            SettingsSection(title: "Custom ad lists", scheme: scheme) {
++                if blocker.custom.isEmpty {
++                    note("No custom lists yet. Enter a direct HTTPS link to add one.")
++                } else {
++                    VStack(spacing: 0) {
++                        ForEach(blocker.custom, id: \.self) { url in
++                            if url != blocker.custom.first { SettingsHairline(scheme: scheme) }
++                            customRow(url)
++                        }
++                    }
++                    .liftCard(scheme)
++                }
++                importCard
++                if let error = blocker.listError, blocker.failedImport == nil || blocker.failedImport != regionalList?.address {
++                    Text(verbatim: error)
++                        .zenFont(13, design: .rounded)
++                        .foregroundStyle(.orange)
++                        .padding(.horizontal, 4)
++                        .accessibilityLabel(Text("Error: \(error)"))
++                }
++                note("Each list can contain up to 100,000 domain rules like ||ads.example^. Remove and add a list again to refresh it.")
++            }
++        }
++        .scrollDismissesKeyboard(.interactively)
++    }
++
++    private var regionalList: RegionalFilter? {
++        RegionalFilter.recommendation(for: Locale.current.region?.identifier)
++    }
++
++    private func recommendation(_ list: RegionalFilter) -> some View {
++        let added = list.isAdded(to: blocker.custom)
++        let loading = blocker.importingAddress == list.address
++        let failed = blocker.failedImport == list.address && blocker.listError != nil
++        let full = blocker.custom.count >= CustomFilter.maximumLists && !added
++        return SettingsSection(title: "Recommended for your region", scheme: scheme) {
++            Button {
++                editingAddress = false
++                Task { await blocker.addCustom(list.address) }
++            } label: {
++                SettingsRow(title: "\(list.name)", systemImage: "globe", scheme: scheme,
++                            subtitle: "Domain blocking rules only") {
++                    if loading {
++                        ProgressView().tint(Palette.coral(scheme)).accessibilityLabel("Importing list")
++                    } else {
++                        Text(added ? "Added" : (failed ? "Retry" : "Add"))
++                            .zenFont(15, weight: .semibold, design: .rounded)
++                            .foregroundStyle(added || full ? Palette.ink(scheme).opacity(0.55) : Palette.coral(scheme))
++                    }
++                }
++            }
++            .buttonStyle(PressedButtonStyle())
++            .disabled(added || blocker.importing || full)
++            .accessibilityIdentifier("settings.filterLists.regional")
++            .liftCard(scheme)
++            if full {
++                note("Remove a custom list to make room for this one.")
++            } else if failed {
++                note("Could not import this list. Check your connection and available storage, then retry.")
++            } else if added {
++                note("You can remove this list under Custom ad lists.")
++            }
++        }
++    }
++
++    private func customRow(_ url: String) -> some View {
++        SettingsRow(
++            title: "\(regionalList.flatMap { $0.isAdded(to: [url]) ? $0.name : nil } ?? URL(string: url)?.host ?? url)",
++            systemImage: "link",
++            scheme: scheme,
++            subtitle: "\(url)"
++        ) {
++            Button(role: .destructive) {
++                blocker.removeCustom(url)
++            } label: {
++                Image(systemName: "trash")
++                    .font(.system(size: 14, weight: .semibold))
++                    .foregroundStyle(Color.red.opacity(0.8))
++                    .frame(width: 44, height: 44)
++                    .contentShape(Rectangle())
++            }
++            .buttonStyle(LiquidPressButtonStyle())
++            .accessibilityLabel(Text("Remove \(url)"))
++        }
++        .padding(.vertical, 4)
++    }
++
++    private var importCard: some View {
++        VStack(spacing: 0) {
++            VStack(alignment: .leading, spacing: 4) {
++                Text("HTTPS list URL")
++                    .zenFont(12, weight: .medium, design: .rounded)
++                    .foregroundStyle(Palette.ink(scheme).opacity(0.5))
++                    .accessibilityHidden(true)
++                TextField("https://example.com/filters.txt", text: $address)
++                    .zenFont(15, design: .rounded)
++                    .foregroundStyle(Palette.ink(scheme))
++                    .tint(Palette.coral(scheme))
++                    .keyboardType(.URL)
++                    .textInputAutocapitalization(.never)
++                    .autocorrectionDisabled()
++                    .focused($editingAddress)
++                    .submitLabel(.go)
++                    .onSubmit { addList() }
++                    .accessibilityLabel(Text("HTTPS list URL"))
++            }
++            .padding(.horizontal, 16)
++            .padding(.vertical, 10)
++            SettingsHairline(scheme: scheme)
++            if blocker.importing && blocker.importingAddress != regionalList?.address {
++                progress("Importing list…")
++                    .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
++                    .padding(.horizontal, 16)
++            } else {
++                Button(action: addList) {
++                    SettingsRow(title: "Add list", systemImage: "plus", scheme: scheme, color: Palette.coral(scheme)) {
++                        EmptyView()
++                    }
++                }
++                .buttonStyle(PressedButtonStyle())
++                .disabled(input.isEmpty || blocker.importing)
++                .opacity(input.isEmpty ? 0.5 : 1)
++            }
++        }
++        .liftCard(scheme)
++    }
++
++    private var input: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
++
++    private func addList() {
++        let url = input
++        guard !url.isEmpty, !blocker.importing else { return }
++        editingAddress = false
++        Task {
++            await blocker.addCustom(url)
++            if input == url, blocker.listError == nil, blocker.custom.contains(url) { address = "" }
++        }
++    }
++
++    private func progress(_ title: LocalizedStringKey) -> some View {
++        HStack(spacing: 8) {
++            ProgressView().tint(Palette.coral(scheme))
++            note(title)
++        }
++        .accessibilityElement(children: .combine)
++    }
++
++    private func note(_ title: LocalizedStringKey) -> some View {
++        Text(title)
++            .zenFont(13, design: .rounded)
++            .foregroundStyle(Palette.ink(scheme).opacity(0.6))
++            .fixedSize(horizontal: false, vertical: true)
++            .padding(.horizontal, 4)
++    }
++}
++
+ /// "Site Settings" inside the browser menu: the switches for one site. A switch
+ /// that is off in Settings stays off here, with a note saying so.
+ struct SiteSettingsControls: View {
+@@ -263,3 +462,19 @@ struct ContentBlockingSetupView: View {
+         .interactiveDismissDisabled()
+     }
+ }
++
++private extension FilterList {
++    var displayName: String {
++        switch self {
++        case .easylist: return "EasyList"
++        case .easyprivacy: return "EasyPrivacy"
++        case .ublockFilters: return "uBlock filters"
++        case .ublockBadware: return "uBlock Badware"
++        case .ublockQuickFixes: return "uBlock Quick fixes"
++        case .ublockPrivacy: return "uBlock Privacy"
++        case .ublockUnbreak: return "uBlock Unbreak"
++        case .peterLowe: return "Peter Lowe’s list"
++        case .hageziLight: return "HaGeZi Multi LIGHT"
++        }
++    }
++}
+diff --git a/ios/ZenCompanion/Settings/SettingsSearch.swift b/ios/ZenCompanion/Settings/SettingsSearch.swift
+index 8a41626222423fb37d138e8cde86c187ccb2b5cf..ce6ba5c4ae91e4191614f54dacffbcec9660050c 100644
+--- a/ios/ZenCompanion/Settings/SettingsSearch.swift
++++ b/ios/ZenCompanion/Settings/SettingsSearch.swift
+@@ -83,6 +83,7 @@ extension SettingsSearchItem {
+         .init(id: "ads", title: "blocking.ads", page: .privacy, anchor: "content_blocking", symbol: "hand.raised"),
+         .init(id: "trackers", title: "blocking.trackers", page: .privacy, anchor: "content_blocking", symbol: "eye.slash"),
+         .init(id: "cookie_banners", title: "blocking.cookie_banners", page: .privacy, anchor: "content_blocking", symbol: "checkmark.seal"),
++        .init(id: "filter_lists", title: "Filter lists", page: .privacy, anchor: "content_blocking", symbol: "line.3.horizontal.decrease.circle"),
+         .init(id: "extra_noise", title: "Extra fingerprint noise", page: .privacy, anchor: "extra_noise", symbol: "waveform.path"),
+         .init(id: "privacy_signals", title: "Privacy signals", page: .privacy, anchor: "privacy_signals", symbol: "hand.raised"),
+         .init(id: "clear_website_data", title: "settings.clear_website_data", page: .privacy, anchor: "clear_website_data", symbol: "trash"),
+diff --git a/ios/ZenCompanionTests/App/ContentBlockingTests.swift b/ios/ZenCompanionTests/App/ContentBlockingTests.swift
+index 3429fcacdd83134a2386103b737e68d02f15b1cd..39cb49ae1d82b993e785ac19e45bfd0cabe0cd0a 100644
+--- a/ios/ZenCompanionTests/App/ContentBlockingTests.swift
++++ b/ios/ZenCompanionTests/App/ContentBlockingTests.swift
+@@ -4,6 +4,45 @@ import XCTest
+ @testable import ZenCompanion
+ 
+ final class BlockListTests: XCTestCase {
++    func testRegionalFiltersUseRegionAndNeverGuess() throws {
++        XCTAssertEqual(RegionalFilter.recommendation(for: "se")?.name, "Frellwit's Swedish Filter")
++        XCTAssertEqual(RegionalFilter.recommendation(for: "TR")?.address,
++                       "https://filters.adtidy.org/extension/ublock/filters/13.txt")
++        for region in ["SE", "TR", "DE", "AT", "JP", "NL", "ES", "PT", "BR", "FR"] {
++            let list = try XCTUnwrap(RegionalFilter.recommendation(for: region))
++            XCTAssertNotNil(CustomFilter.url(list.address))
++        }
++        for region in [nil, "", "US", "ZZ", "sv-SE", "419"] {
++            XCTAssertNil(RegionalFilter.recommendation(for: region))
++        }
++    }
++
++    func testManualRegionalListAndRemoval() throws {
++        let list = try XCTUnwrap(RegionalFilter.recommendation(for: "TR"))
++        XCTAssertTrue(list.isAdded(to: [list.address]))
++        XCTAssertTrue(list.isAdded(to: ["https://FILTERS.ADTIDY.ORG:443/extension/ublock/filters/13.txt"]))
++        XCTAssertFalse(list.isAdded(to: [list.address + "?other=1"]))
++        XCTAssertFalse(list.isAdded(to: []))
++    }
++
++    func testRegionalSamplesStayDomainOnly() throws {
++        let sample = "||ads.samnytt.se^\r\n||stads.cfd^\nexample.org##+js(foo)\n||other.example^$script"
++        let filtered = try XCTUnwrap(CustomFilter.rules(sample))
++        XCTAssertEqual(filtered, "||ads.samnytt.se^\n||stads.cfd^")
++        XCTAssertEqual(BlockList.parse(filtered).ruleCount, 2)
++    }
++
++    func testCustomImportsOnlyDomainBlocks() throws {
++        XCTAssertNotNil(CustomFilter.url("https://example.org/list"))
++        for url in ["http://example.org", "https://user@example.org", "javascript:alert(1)", "https:///list"] {
++            XCTAssertNil(CustomFilter.url(url))
++        }
++        XCTAssertNil(CustomFilter.rules("<html>error</html>"))
++        let rules = try XCTUnwrap(CustomFilter.rules("||ads.example^\r\nsite##+js(foo)\nalert(1)\n@@||ads.example^"))
++        XCTAssertEqual(rules, "||ads.example^")
++        XCTAssertTrue(BlockList.parse(rules).blocks(requestHost: "ads.example", pageHost: "site.example"))
++    }
++
+     private let sample = """
+     [Adblock Plus 2.0]
+     ! Version: 202610242150
